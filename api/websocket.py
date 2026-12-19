@@ -1,53 +1,37 @@
+﻿"""Optional authenticated WebSocket transport; first message contains a bearer token."""
 import asyncio
-import json
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from api.routes import active_workflows
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException
+from api.auth_routes import get_current_user
+from api.routes import owned_run
+from db.database import AsyncSessionLocal
 
 ws_router = APIRouter()
 
 
 @ws_router.websocket("/ws/execution/{workflow_id}")
 async def execution_ws(websocket: WebSocket, workflow_id: str):
-    """
-    WebSocket endpoint — streams live execution logs to the frontend.
-    Client connects immediately after starting a workflow.
-    Server pushes log updates every 500ms until workflow completes.
-    """
     await websocket.accept()
-
     try:
-        last_log_count = 0
-
+        credentials = await asyncio.wait_for(websocket.receive_json(), timeout=5)
+        async with AsyncSessionLocal() as db:
+            user = await get_current_user(token=credentials.get("token", ""), db=db)
+            user_id = user.id
+        last_count = 0
         while True:
-            workflow = active_workflows.get(workflow_id)
-
-            if not workflow:
-                await websocket.send_json({"type": "error", "message": "Workflow not found"})
+            async with AsyncSessionLocal() as db:
+                row = await owned_run(workflow_id, user_id, db)
+                payload = row.payload
+            logs = payload.get("logs", [])
+            for message in logs[last_count:]:
+                await websocket.send_json({"type": "log", "message": message})
+            last_count = len(logs)
+            if payload["status"] != "running":
+                await websocket.send_json({"type": "complete", **{k: v for k, v in payload.items() if k != "user_id"}})
                 break
-
-            logs = workflow.get("logs", [])
-
-            # Only push new log lines
-            if len(logs) > last_log_count:
-                new_logs = logs[last_log_count:]
-                for log_line in new_logs:
-                    await websocket.send_json({
-                        "type": "log",
-                        "message": log_line,
-                        "node": workflow.get("current_node", ""),
-                    })
-                last_log_count = len(logs)
-
-            # Notify completion
-            if workflow["status"] in ("done", "error"):
-                await websocket.send_json({
-                    "type": "complete",
-                    "status": workflow["status"],
-                    "result": workflow.get("result"),
-                })
-                break
-
-            await asyncio.sleep(0.5)
-
+            await asyncio.sleep(1)
+    except (HTTPException, TimeoutError, ValueError, AttributeError):
+        await websocket.close(code=1008)
     except WebSocketDisconnect:
-        pass
+        return
+    else:
+        await websocket.close()

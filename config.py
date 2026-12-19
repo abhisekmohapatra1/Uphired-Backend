@@ -6,7 +6,7 @@ ENV_FILE = Path(__file__).parent / ".env"
 
 class Settings(BaseSettings):
     # Required
-    OPENROUTER_API_KEY: str
+    OPENROUTER_API_KEY: str = ""
 
     # Optional fallback keys — comma-separated list used for failover on 429/no-credits
     OPENROUTER_API_KEYS: str = ""
@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     # App
     LOG_LEVEL: str = "DEBUG"
     APP_ENV: str = "development"
+    AUTH_SECRET_KEY: str = ""
+    BROWSER_EXECUTABLE_PATH: str = ""
 
     # ← ADD THIS LINE
     TARGET_MARKET: str = "global"   # change to "india" to include Naukri searches

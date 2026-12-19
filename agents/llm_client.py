@@ -118,11 +118,6 @@ class OpenRouterLLM:
                 if not _is_retryable_error(exc):
                     raise
                 _mark_degraded(api_key)
-                logger.warning(
-                    f"OpenRouter call failed with key #{attempt + 1}: {exc} — "
-                    f"retrying with another key"
-                )
-        logger.error(
-            f"All {len(_API_KEYS)} OpenRouter API keys failed: {last_error}"
-        )
+                logger.warning("OpenRouter call failed ({}); trying another key", type(exc).__name__)
+        logger.error("OpenRouter request failed after {} attempt(s)", len(_API_KEYS))
         raise last_error

@@ -1,8 +1,11 @@
 import asyncio
 import json
 import concurrent.futures
+from urllib.parse import quote, quote_plus
+from agents.matching import title_relevance
 from playwright.sync_api import sync_playwright
 from loguru import logger
+from config import settings
 
 try:
     from langsmith import traceable
@@ -27,7 +30,7 @@ USER_AGENT = (
 def _make_browser(p):
     return p.chromium.launch(
         headless=True,
-        executable_path=BRAVE_PATH,
+        executable_path=settings.BROWSER_EXECUTABLE_PATH or None,
         args=LAUNCH_ARGS,
     )
 
@@ -44,6 +47,14 @@ def _make_page(browser):
         lambda r: r.abort()
     )
     return page
+
+
+def _card_text(card, selectors):
+    for selector in selectors:
+        element = card.locator(selector)
+        if element.count():
+            return element.first.inner_text(timeout=1500).strip()
+    return ""
 
 
 # ── RemoteOK ──────────────────────────────────────────────────────────────────
@@ -77,11 +88,11 @@ def _search_remoteok_sync(query: str) -> list[dict]:
                 tags = [t.lower() for t in job.get("tags", [])]
                 combined = title + " " + " ".join(tags)
 
-                if any(kw in combined for kw in keywords):
+                if title_relevance(job.get("position", ""), query) >= 0.5:
                     results.append({
                         "title": job.get("position", ""),
                         "company": job.get("company", ""),
-                        "location": "Remote",
+                        "location": job.get("location", "") or "",
                         "salary": job.get("salary", ""),
                         "skills": job.get("tags", [])[:10],
                         "description": job.get("description", "")[:300],
@@ -112,10 +123,10 @@ def _search_linkedin_sync(query: str) -> list[dict]:
             browser = _make_browser(p)
             page = _make_page(browser)
 
-            encoded = query.replace(" ", "%20")
+            encoded = quote(query, safe="")
             url = (
                 f"https://www.linkedin.com/jobs/search/"
-                f"?keywords={encoded}&f_WT=2&sortBy=DD"
+                f"?keywords={encoded}&sortBy=DD"
             )
             page.goto(url, wait_until="domcontentloaded", timeout=25000)
             page.wait_for_timeout(4000)
@@ -178,8 +189,8 @@ def _search_indeed_sync(query: str) -> list[dict]:
             page = _make_page(browser)
 
             # Indeed RSS feed — reliable, no JS rendering needed
-            encoded = query.replace(" ", "+")
-            url = f"https://www.indeed.com/rss?q={encoded}&l=remote&sort=date"
+            encoded = quote_plus(query)
+            url = f"https://www.indeed.com/rss?q={encoded}&sort=date"
             logger.debug(f"Indeed RSS: {url}")
             page.goto(url, wait_until="domcontentloaded", timeout=20000)
             page.wait_for_timeout(2000)
@@ -218,7 +229,7 @@ def _search_indeed_sync(query: str) -> list[dict]:
                     results.append({
                         "title": title_text,
                         "company": company,
-                        "location": "Remote",
+                        "location": "",
                         "salary": "",
                         "skills": [],
                         "description": description,
@@ -241,9 +252,9 @@ def _search_indeed_html_sync(query: str) -> list[dict]:
             browser = _make_browser(p)
             page = _make_page(browser)
 
-            encoded = query.replace(" ", "+")
+            encoded = quote_plus(query)
             page.goto(
-                f"https://www.indeed.com/jobs?q={encoded}&l=remote&sort=date",
+                f"https://www.indeed.com/jobs?q={encoded}&sort=date",
                 wait_until="domcontentloaded", timeout=20000
             )
             page.wait_for_timeout(4000)
@@ -276,7 +287,7 @@ def _search_indeed_html_sync(query: str) -> list[dict]:
                     if title and job_url.startswith("http"):
                         results.append({
                             "title": title, "company": company,
-                            "location": "Remote", "salary": "",
+                            "location": _card_text(card, ["[data-testid='text-location']", "div.companyLocation"]), "salary": "",
                             "skills": [], "description": "",
                             "url": job_url, "source": "indeed",
                         })
@@ -300,7 +311,7 @@ def _search_naukri_sync(query: str) -> list[dict]:
             browser = _make_browser(p)
             page = _make_page(browser)
 
-            encoded = query.replace(" ", "-").lower()
+            encoded = quote(query.replace(" ", "-").lower(), safe="-")
             url = f"https://www.naukri.com/{encoded}-jobs"
             logger.debug(f"Naukri URL: {url}")
             page.goto(url, wait_until="domcontentloaded", timeout=25000)
@@ -359,7 +370,7 @@ def _search_naukri_sync(query: str) -> list[dict]:
                     results.append({
                         "title": title,
                         "company": company,
-                        "location": "India",
+                        "location": _card_text(card, ["span.locWdth", "span[class*='locWdth']", "li.location"]),
                         "salary": "",
                         "skills": [],
                         "description": f"Experience: {exp}",
@@ -386,7 +397,7 @@ def _search_wellfound_sync(query: str) -> list[dict]:
             browser = _make_browser(p)
             page = _make_page(browser)
 
-            encoded = query.replace(" ", "%20")
+            encoded = quote(query, safe="")
             url = f"https://wellfound.com/jobs?q={encoded}"
             page.goto(url, wait_until="domcontentloaded", timeout=25000)
             page.wait_for_timeout(4000)
@@ -411,7 +422,7 @@ def _search_wellfound_sync(query: str) -> list[dict]:
                     results.append({
                         "title": title,
                         "company": company,
-                        "location": "Remote",
+                        "location": _card_text(card, ["[data-test='job-location']"]),
                         "salary": "",
                         "skills": [],
                         "description": "",
@@ -438,7 +449,7 @@ def _search_ycombinator_sync(query: str) -> list[dict]:
             browser = _make_browser(p)
             page = _make_page(browser)
 
-            encoded = query.replace(" ", "%20")
+            encoded = quote(query, safe="")
             url = f"https://www.ycombinator.com/jobs/search?query={encoded}"
             page.goto(url, wait_until="domcontentloaded", timeout=20000)
             page.wait_for_timeout(3000)
@@ -460,7 +471,7 @@ def _search_ycombinator_sync(query: str) -> list[dict]:
                     results.append({
                         "title": title,
                         "company": company,
-                        "location": "Remote",
+                        "location": _card_text(card, ["[class*='_location_']"]),
                         "salary": "",
                         "skills": [],
                         "description": "",

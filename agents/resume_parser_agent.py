@@ -1,15 +1,15 @@
 import json
 import re
-from pathlib import Path
-from loguru import logger
-from langchain_core.messages import HumanMessage, SystemMessage
-from config import settings
-from agents.llm_client import OpenRouterLLM
+from threading import Lock
 
-llm = OpenRouterLLM(
-    model=settings.EXTRACTOR_MODEL,
-    temperature=0,
-)
+import pymupdf
+from langchain_core.messages import HumanMessage, SystemMessage
+
+from agents.llm_client import OpenRouterLLM
+from config import settings
+
+llm = OpenRouterLLM(model=settings.EXTRACTOR_MODEL, temperature=0)
+pdf_lock = Lock()
 
 PARSER_PROMPT = """
 Extract ALL information from this resume text and return ONLY valid JSON.
@@ -58,44 +58,32 @@ Rules:
 """
 
 
-async def parse_resume(pdf_path: str) -> dict:
-    """
-    Extracts structured profile data from a resume PDF.
-    Uses PyMuPDF to extract text, then LLM to parse into JSON.
-    """
-    try:
-        import fitz   # PyMuPDF
-    except ImportError:
-        raise RuntimeError("Run: pip install pymupdf")
+def extract_resume_text(content: bytes, include_text: bool) -> str:
+    """Validate the PDF and extract a bounded text sample."""
+    with pdf_lock, pymupdf.open(stream=content, filetype="pdf") as document:
+        if not document.is_pdf or document.needs_pass or not len(document):
+            raise ValueError("Use an unlocked PDF with at least one page.")
+        if not include_text:
+            return ""
+        lines = []
+        remaining = 8000
+        for index in range(min(len(document), 20)):
+            page_text = document[index].get_text()[:remaining]
+            lines.append(page_text)
+            remaining -= len(page_text)
+            if not remaining:
+                break
+        return "\n".join(lines).strip()
 
-    # Extract text from all pages
-    doc = fitz.open(pdf_path)
-    full_text = ""
-    for page in doc:
-        full_text += page.get_text()
-    doc.close()
 
-    if not full_text.strip():
-        raise ValueError("Could not extract text from PDF. Is it a scanned image?")
-
-    logger.info(f"Extracted {len(full_text)} chars from resume PDF")
-
-    # Truncate if too long — LLMs have context limits
-    resume_text = full_text[:8000]
-
+async def parse_resume(resume_text: str) -> dict:
     response = await llm.ainvoke([
         SystemMessage(content=PARSER_PROMPT),
         HumanMessage(content=f"Resume text:\n\n{resume_text}"),
     ])
-
-    content = response.content.strip()
-    # Strip markdown fences
-    content = re.sub(r"```json|```", "", content).strip()
-
-    try:
-        profile = json.loads(content)
-        logger.info(f"Resume parsed: {profile.get('full_name')} | {len(profile.get('skills', []))} skills")
-        return profile
-    except json.JSONDecodeError as e:
-        logger.error(f"Resume parse JSON error: {e}")
-        raise ValueError(f"LLM returned invalid JSON: {e}")
+    content = response.text.strip()
+    content = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", content, flags=re.IGNORECASE)
+    profile = json.loads(content)
+    if not isinstance(profile, dict):
+        raise ValueError("Expected a JSON object")
+    return profile

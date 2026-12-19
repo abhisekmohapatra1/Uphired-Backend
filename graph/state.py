@@ -15,9 +15,21 @@ class JobListing:
     url: str = ""
     source: str = ""
     match_score: float = 0.0
+    inferred_skills: List[str] = field(default_factory=list)
+    matched_skills: List[str] = field(default_factory=list)
+    missing_skills: List[str] = field(default_factory=list)
+    match_reasons: List[str] = field(default_factory=list)
 
 
 class AgentState(TypedDict):
+    broadening_mode: str
+    relevance_mode: str
+    location: str
+    remote_only: bool
+    min_score: float
+    proposed_queries: List[str]
+    review_required: bool
+    quality: dict
     # Input
     user_query: str
     user_skills: List[str]

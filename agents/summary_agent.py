@@ -1,68 +1,20 @@
-from loguru import logger
-from langchain_core.messages import HumanMessage, SystemMessage
-from graph.state import AgentState
-from config import settings
-from agents.llm_client import OpenRouterLLM
+﻿from graph.state import AgentState
 
-
-llm = OpenRouterLLM(
-    model=settings.SUMMARY_MODEL,
-    temperature=0.3,
-)
-
-SUMMARY_PROMPT = """
-You are a career assistant. Generate a concise markdown job search report.
-Include:
-- Total jobs found and search summary
-- Top 5 jobs with match score, company, title, URL
-- Skills you matched
-- Skills you're missing (based on jobs that didn't match well)
-- One actionable recommendation
-
-Keep it under 400 words. Use markdown formatting.
-"""
+SUMMARY_PROMPT = "Summarize only supplied jobs and explicitly listed requirements. Never invent vacancies, skills, salaries, or a probability of hiring."
 
 
 async def summary_node(state: AgentState) -> dict:
-    """
-    Summary agent — generates a human-readable markdown report.
-    """
-    logger.info("Summary agent starting")
-
-    ranked_jobs = state.get("ranked_jobs", [])
-    
-    if not ranked_jobs:
-        return {
-            "final_report": "## No jobs found\n\nTry broadening your search or adjusting your skills.",
-            "current_step": "done",
-        }
-
-    # Build compact job list for LLM (avoid token bloat)
-    jobs_summary = "\n".join([
-        f"- {j.title} at {j.company} | score: {j.match_score} | skills: {', '.join(j.skills[:5])} | {j.url}"
-        for j in ranked_jobs[:10]
-    ])
-
-    user_message = f"""
-    User query: {state['user_query']}
-    User skills: {', '.join(state.get('user_skills', []))}
-    
-    Jobs found:
-    {jobs_summary}
-    
-    Errors encountered: {', '.join(state.get('errors', [])) or 'none'}
-    """
-
-    response = await llm.ainvoke([
-        SystemMessage(content=SUMMARY_PROMPT),
-        HumanMessage(content=user_message),
-    ])
-
-    log_entry = "[Summary] Report generated"
-    logger.info(log_entry)
-
-    return {
-        "final_report": response.content,
-        "current_step": "done",
-        "execution_log": state.get("execution_log", []) + [log_entry],
-    }
+    jobs = state.get("ranked_jobs", [])
+    if not jobs:
+        report = "No listings met your relevance and location filters."
+        if state.get("review_required"):
+            report += " Review the proposed broader queries below. Your original ranking criteria will remain in effect."
+        else:
+            report += " Try a role title, fewer location constraints, or another source."
+    else:
+        report = f"Found {len(jobs)} relevant listings. Scores combine role keyword coverage (70%) with explicitly listed skill coverage (30%); they are not hiring probabilities.\n\n"
+        report += "\n".join(f"{i + 1}. {job.title} at {job.company or 'company not listed'} — {round(job.match_score * 100)}% evidence score" for i, job in enumerate(jobs[:5]))
+        report += "\n\nConfirm eligibility, experience requirements, and vacancy availability on the original listing before applying."
+    if state.get("errors"):
+        report += "\n\nSome sources returned no data or failed. See source warnings; this is not a complete view of the job market."
+    return {"final_report": report, "current_step": "done", "execution_log": state.get("execution_log", []) + ["[Summary] Evidence-based report generated"]}

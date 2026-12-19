@@ -1,108 +1,33 @@
-import json
+﻿"""Normalize observed source fields without inventing requirements."""
 from loguru import logger
-from langchain_core.messages import HumanMessage, SystemMessage
 from graph.state import AgentState, JobListing
-from config import settings
-from agents.llm_client import OpenRouterLLM
+from agents.matching import canonical_url
 
-llm = OpenRouterLLM(
-    model=settings.EXTRACTOR_MODEL,
-    temperature=0,
-)
-
-ENRICHMENT_PROMPT = """
-Given this job listing title, company, and description, infer the key skills,
-tools, or qualifications this role likely requires.
-
-This could be ANY profession — tech, healthcare, finance, design, marketing, etc.
-Return skills/qualifications relevant to THAT specific role.
-
-Return ONLY a JSON array of short skill strings, no explanation, no markdown.
-Examples:
-- Software role: ["python", "aws", "docker", "sql"]
-- Marketing role: ["seo", "google analytics", "copywriting", "campaign management"]  
-- Nurse role: ["patient care", "icu", "bls certification", "emr systems"]
-- Finance role: ["excel", "financial modeling", "cfa", "risk analysis"]
-
-5-8 skills maximum.
-"""
+# Kept for the optional historical prompt evaluation suite, not runtime extraction.
+ENRICHMENT_PROMPT = "Return a JSON list of skills explicitly stated in the supplied job title or description. Do not infer requirements."
 
 
-async def _enrich_skills(job: dict) -> list[str]:
-    """Infer skills from job title + description. Works for any profession."""
-    if job.get("skills"):
-        return job["skills"]
-
-    try:
-        response = await llm.ainvoke([
-            SystemMessage(content=ENRICHMENT_PROMPT),
-            HumanMessage(content=(
-                f"Title: {job.get('title', '')}\n"
-                f"Company: {job.get('company', '')}\n"
-                f"Description: {job.get('description', '')}"
-            )),
-        ])
-        content = response.content.strip().lstrip("```json").lstrip("```").rstrip("```").strip()
-        skills = json.loads(content)
-        return [s.lower().strip() for s in skills if isinstance(s, str)]
-    except Exception as e:
-        logger.debug(f"Skill enrichment failed: {e}")
-        # Fallback: use meaningful words from title
-        stopwords = {"and", "or", "the", "for", "with", "at", "in", "of", "to", "a"}
-        return [
-            w.lower() for w in job.get("title", "").split()
-            if len(w) > 3 and w.lower() not in stopwords
-        ]
+def text(value, limit=500):
+    return str(value).strip()[:limit] if value is not None else ""
 
 
 async def extractor_node(state: AgentState) -> dict:
-    logger.info("Extractor agent starting")
-
-    log = list(state.get("execution_log", []))
-    errors = list(state.get("errors", []))
-    scraped_jobs = state.get("scraped_jobs", [])
-
-    if not scraped_jobs:
-        log.append("[Extractor] No scraped jobs to process")
-        return {
-            "extracted_jobs": [],
-            "search_broadened": True,
-            "current_step": "ranker",
-            "errors": errors,
-            "execution_log": log,
-        }
-
-    all_jobs: list[JobListing] = []
-
-    for job_dict in scraped_jobs:
-        url = job_dict.get("url", "")
-        if not url.startswith("http"):
+    jobs = []
+    for raw in state.get("scraped_jobs", []):
+        if not isinstance(raw, dict):
             continue
-
-        skills = await _enrich_skills(job_dict)
-
-        job = JobListing(
-            title=job_dict.get("title", "").strip(),
-            company=job_dict.get("company", "").strip(),
-            location=job_dict.get("location", "").strip(),
-            salary=job_dict.get("salary", "").strip(),
-            skills=skills,
-            description=job_dict.get("description", "")[:300],
-            url=url,
-            source=job_dict.get("source", ""),
-        )
-
-        if job.title:
-            all_jobs.append(job)
-
-    log_entry = f"[Extractor] Processed {len(all_jobs)} jobs"
-    logger.info(log_entry)
-    log.append(log_entry)
-
-    return {
-        "extracted_jobs": all_jobs,
-        "search_broadened": len(all_jobs) == 0,
-        "current_step": "ranker",
-        "errors": errors,
-        "execution_log": log,
-    }
+        url = canonical_url(text(raw.get("url"), 2000))
+        title = text(raw.get("title"), 255)
+        if not url or not title:
+            continue
+        raw_skills = raw.get("skills")
+        skills = list(dict.fromkeys(s.strip()[:100] for s in raw_skills if isinstance(s, str) and s.strip()))[:50] if isinstance(raw_skills, list) else []
+        jobs.append(JobListing(
+            title=title, company=text(raw.get("company"), 255),
+            location=text(raw.get("location"), 255), salary=text(raw.get("salary"), 100),
+            skills=skills, description=text(raw.get("description"), 2000),
+            url=url, source=text(raw.get("source"), 100),
+        ))
+    message = f"[Extractor] Normalized {len(jobs)} source listings without inferred requirements"
+    logger.info(message)
+    return {"extracted_jobs": jobs, "current_step": "ranker", "execution_log": state.get("execution_log", []) + [message]}
