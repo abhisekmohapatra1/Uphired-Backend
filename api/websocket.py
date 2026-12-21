@@ -26,7 +26,7 @@ async def execution_ws(websocket: WebSocket, workflow_id: str):
                 await websocket.send_json({"type": "log", "message": message})
             last_count = len(logs)
             if payload["status"] != "running":
-                await websocket.send_json({"type": "complete", **{k: v for k, v in payload.items() if k != "user_id"}})
+                await websocket.send_json({"type": "complete", **{k: v for k, v in payload.items() if k not in {"user_id", "_review"}}})
                 break
             await asyncio.sleep(1)
     except (HTTPException, TimeoutError, ValueError, AttributeError):

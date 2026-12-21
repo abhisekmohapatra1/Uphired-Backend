@@ -10,10 +10,16 @@ class JobListing:
     company: str = ""
     location: str = ""
     salary: str = ""
+    posted_at: str = ""
     skills: List[str] = field(default_factory=list)
     description: str = ""
     url: str = ""
     source: str = ""
+    experience_min: Optional[float] = None
+    experience_max: Optional[float] = None
+    experience_evidence: str = ""
+    experience_status: str = "unknown"
+    details_status: str = "partial"
     match_score: float = 0.0
     inferred_skills: List[str] = field(default_factory=list)
     matched_skills: List[str] = field(default_factory=list)

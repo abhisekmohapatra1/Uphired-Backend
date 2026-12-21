@@ -40,7 +40,7 @@ flowchart LR
 ```
 
 - The first pass sends the exact role query to every selected source.
-- Broadening has three modes: `review` (default), `auto`, and `off`. It removes seniority modifiers and substitutes established role synonyms. It never drops location/remote constraints or changes the original ranking query. Automatic broadening runs at most once, with at most two variants. If no safe variant exists, it stops.
+- Broadening has three modes: `review` (default), `auto`, and `off`. For Agentic AI Engineer, it suggests LLM Engineer, Generative AI Engineer and AI Engineer. Balanced mode labels related roles and checks earlier listings again against approved titles. Strict mode still requires the original role terms. Location, remote and minimum score filters remain active. Automatic broadening runs once with up to three variants. Review mode lets you try the remaining titles if a single choice yields no matches.
 - Human review is a durable result state, not a waiting worker. The approval endpoint verifies ownership and accepts only the recorded proposals, then starts a new run. Users can ignore proposals or edit the form to start a different search.
 - Balanced matching requires at least half of normalized role terms, a relevant domain term, and a compatible occupation when one is specified. Strict mode requires every normalized role term. Known spelling aliases are normalized. Seniority is advisory, not a hard eligibility check.
 - The evidence score is **70% role keyword coverage + 30% explicit skill coverage**. Only equivalent names count as the same skill (for example React.js/React); Python does not imply Django/FastAPI. Missing skill evidence contributes zero, rather than fabricated requirements. Scores are not hiring probabilities.
@@ -80,7 +80,7 @@ Optional `/ws/execution/{id}` accepts a JSON first message `{"token":"..."}` wit
 
 ## Persistence and operations
 
-SQLite is the default. Startup creates new additive `applications`, `application_events`, and `search_sessions` tables without altering or deleting existing user/profile tables. Existing data remains intact. This project does not yet have a versioned migration system.
+SQLite is the default. Startup upgrades the older `applications` schema and creates any missing tables. The upgrade imports one usable listing per user and URL, maps legacy failed attempts to Saved, and retains duplicate or unusable rows in the database. User and profile tables are unchanged by this migration.
 
 Use **one Uvicorn worker**. Admission is limited to four concurrent searches globally and one per user within that process. Each search has a 240-second timeout. Progress and final output are persisted; old results survive restarts. Interrupted runs are marked failed at startup, not automatically resumed. In-memory LangGraph checkpoints are released after each run. A cancelled synchronous browser operation can finish its current bounded I/O in its thread; cancellation stops subsequent workflow steps.
 
@@ -109,3 +109,17 @@ The existing `evals` package remains available for historical LLM prompt experim
 ## Known source limitations
 
 Adapters exist for RemoteOK, LinkedIn, Indeed, Naukri, Wellfound and YC Jobs. They depend on public feeds/pages and can return no data because of rate limits, access restrictions, changed markup, or no matching jobs. Selector support is not a guarantee that all six boards currently work. The service does not bypass access controls, verify vacancy freshness, or guarantee geographic eligibility. Live results must be checked at the original listing. Source failures/empty responses are visible in the report.
+
+## Posting requirements and experience
+
+Search retrieves public full descriptions from supported job boards and structured JobPosting data. Retrieval is capped at 36 descriptions per pass, with six concurrent requests, a ten-second total limit per request and a two-megabyte response limit. Full descriptions supplied by RemoteOK are retained. Unavailable or truncated descriptions are marked in results.
+
+Explicit minimum experience above the candidate's entered years excludes a listing before scoring. Ambiguous education alternatives and preferred experience remain unverified. The interface shows the extracted evidence and offers a known-experience filter. This rule-based parser cannot guarantee recognition of every wording.
+
+Skills explicitly mentioned in posting descriptions contribute to ranking and appear as matched and missing skills. Generic software titles can match a specialization stated in their descriptions in balanced mode. Scores describe available evidence, not a guarantee that every required qualification is met.
+
+Applications can be entered with an initial stage, notes and follow-up date. CSV export includes all applications matching the active filters, with Unicode encoding for Excel. External application submission is recorded manually.
+
+Production deployment still requires the operational work described above, including durable worker coordination if scaling beyond one process. Public-board restrictions may prevent complete posting retrieval.
+
+Search results default to newest known publication dates, then evidence score for ties. Dates come from source cards, feeds or JobPosting metadata. Unknown dates appear last and are labelled in the interface. Older listings remain available; publication date does not confirm that a vacancy is still open. Skill badges and scoring compare normalized skill names without case sensitivity.

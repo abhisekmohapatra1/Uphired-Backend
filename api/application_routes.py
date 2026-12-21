@@ -27,6 +27,9 @@ class ApplicationCreate(BaseModel):
     url: HttpUrl = Field(max_length=2000)
     location: str = Field(default="", max_length=255)
     source: str = Field(default="", max_length=100)
+    status: Stage = "saved"
+    notes: str = Field(default="", max_length=10000)
+    follow_up: date | None = None
 
 
 class ApplicationUpdate(BaseModel):
@@ -48,8 +51,12 @@ def serialize(item):
     return {column.name: getattr(item, column.name) for column in Application.__table__.columns if column.name != "user_id"}
 
 
+def visible_applications(user_id):
+    return (Application.user_id == user_id, Application.url.is_not(None))
+
+
 async def owned(db, user_id, application_id):
-    item = await db.scalar(select(Application).where(Application.id == application_id, Application.user_id == user_id))
+    item = await db.scalar(select(Application).where(Application.id == application_id, *visible_applications(user_id)))
     if item is None:
         raise HTTPException(404, "Application not found")
     return item
@@ -65,7 +72,7 @@ async def create_application(req: ApplicationCreate, db: AsyncSession = Depends(
     db.add(item)
     try:
         await db.flush()
-        db.add(ApplicationEvent(application_id=item.id, message="Saved to your workspace"))
+        db.add(ApplicationEvent(application_id=item.id, message=f"Added to workspace as {item.status}"))
         await db.commit()
     except IntegrityError:
         await db.rollback()
@@ -78,7 +85,7 @@ async def list_applications(status: Stage | None = None, q: str = Query(default=
                             overdue: bool = False, offset: int = Query(default=0, ge=0),
                             limit: int = Query(default=20, ge=1, le=100),
                             db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
-    filters = [Application.user_id == user.id]
+    filters = list(visible_applications(user.id))
     if status:
         filters.append(Application.status == status)
     if q.strip():
@@ -92,19 +99,27 @@ async def list_applications(status: Stage | None = None, q: str = Query(default=
 
 @router.get("/summary")
 async def summary(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
-    rows = (await db.execute(select(Application.status, func.count()).where(Application.user_id == user.id).group_by(Application.status))).all()
+    rows = (await db.execute(select(Application.status, func.count()).where(*visible_applications(user.id)).group_by(Application.status))).all()
     counts = {stage: 0 for stage in STAGES}
     counts.update(dict(rows))
-    due = await db.scalar(select(func.count()).select_from(Application).where(Application.user_id == user.id, Application.follow_up <= date.today(), Application.status.in_(["saved", "applied", "interview"])))
+    due = await db.scalar(select(func.count()).select_from(Application).where(*visible_applications(user.id), Application.follow_up <= date.today(), Application.status.in_(["saved", "applied", "interview"])))
     return {"counts": counts, "total": sum(counts.values()), "follow_ups_due": due}
 
 
 @router.get("/export")
-async def export(db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
-    items = (await db.scalars(select(Application).where(Application.user_id == user.id).order_by(Application.id))).all()
+async def export(status: Stage | None = None, q: str = Query(default="", max_length=200), overdue: bool = False,
+                 db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
+    filters = list(visible_applications(user.id))
+    if status:
+        filters.append(Application.status == status)
+    if q.strip():
+        filters.append(or_(Application.title.icontains(q.strip(), autoescape=True), Application.company.icontains(q.strip(), autoescape=True)))
+    if overdue:
+        filters.extend([Application.follow_up <= date.today(), Application.status.in_(["saved", "applied", "interview"])])
+    items = (await db.scalars(select(Application).where(*filters).order_by(Application.id))).all()
     output = io.StringIO(newline="")
     writer = csv.writer(output)
-    fields = ["title", "company", "url", "location", "status", "notes", "follow_up", "created_at"]
+    fields = ["title", "company", "url", "location", "status", "notes", "follow_up", "created_at", "updated_at", "source"]
     writer.writerow(fields)
     for item in items:
         row = []
@@ -113,7 +128,7 @@ async def export(db: AsyncSession = Depends(get_db), user: User = Depends(get_cu
             # Prevent spreadsheet applications from interpreting user text as formulas.
             row.append("'" + value if value.lstrip().startswith(("=", "+", "-", "@")) or value.startswith(("\t", "\r", "\n")) else value)
         writer.writerow(row)
-    return Response(output.getvalue(), media_type="text/csv", headers={"Content-Disposition": 'attachment; filename="uphired-applications.csv"'})
+    return Response("\ufeff" + output.getvalue(), media_type="text/csv", headers={"Content-Disposition": 'attachment; filename="uphired-applications.csv"'})
 
 
 @router.get("/{application_id}/events")

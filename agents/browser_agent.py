@@ -14,57 +14,56 @@ SITE_HANDLERS = {
 }
 
 
+async def search_source(browser, site, queries):
+    """Run a board's queries sequentially so a slow board cannot block others."""
+    jobs, warnings, logs = [], [], []
+    handler = getattr(browser, SITE_HANDLERS[site])
+    for query in queries:
+        try:
+            async with asyncio.timeout(32):
+                listings = await handler(query)
+        except Exception as error:
+            logger.warning("Source {} unavailable: {}", site, type(error).__name__)
+            warnings.append(f"{site} was unavailable for '{query}'.")
+            break
+        jobs.extend(listings)
+        logs.append(f"[Browser] {site}: {len(listings)} listings for '{query}'")
+    if not jobs and not warnings:
+        warnings.append(f"{site} returned no readable listings.")
+    return jobs, warnings, logs
+
+
 async def browser_node(state: AgentState, browser_tools=None) -> dict:
-    logger.info("Browser agent starting")
-
-    # Now stores list[dict] directly — real structured jobs with real URLs
-    all_scraped_jobs = []
-    errors = list(state.get("errors", []))
-    log = list(state.get("execution_log", []))
-    retry_count = state.get("retry_count", 0)
-
-    # Injectable for evals (FakeBrowser); defaults to the real playwright tools
-    tools = browser_tools if browser_tools is not None else BrowserTools()
+    tools = browser_tools if browser_tools is not None else BrowserTools(state.get("location", ""))
+    sources = {}
+    for task in state.get("search_plan", []):
+        site = task["site"].lower()
+        if site in SITE_HANDLERS:
+            sources.setdefault(site, []).append(task["query"])
 
     async with tools as browser:
-        for task in state.get("search_plan", []):
-            site = task.get("site", "").lower()
-            query = task.get("query", "")
+        results = await asyncio.gather(*(
+            search_source(browser, site, queries) for site, queries in sources.items()
+        ))
 
-            handler_name = SITE_HANDLERS.get(site)
-            if not handler_name:
-                logger.warning(f"Unknown site '{site}', skipping")
-                continue
-
-            log_entry = f"[Browser] Searching '{query}' on {site}"
-            logger.info(log_entry)
-            log.append(log_entry)
-
-            try:
-                handler = getattr(browser, handler_name)
-                jobs: list[dict] = await handler(query)
-
-                if jobs:
-                    all_scraped_jobs.extend(jobs)
-                    log.append(f"[Browser] ✓ {site}: {len(jobs)} jobs ")
-                else:
-                    msg = f"[Browser] ✗ {site}: 0 jobs found"
-                    logger.warning(msg)
-                    errors.append(msg)
-
-            except Exception as e:
-                error_msg = f"[Browser] ✗ {site} crashed: {str(e)[:100]}"
-                logger.error(error_msg)
-                errors.append(error_msg)
-                await asyncio.sleep(1)
-
+    jobs = list(state.get("scraped_jobs", [])) if state.get("search_broadened") else []
+    errors = list(state.get("errors", []))
+    logs = list(state.get("execution_log", []))
+    for listings, warnings, entries in results:
+        jobs.extend(listings)
+        errors.extend(warnings)
+        logs.extend(entries)
+    if browser_tools is None:
+        from tools.job_details import enrich_jobs
+        jobs = await enrich_jobs(jobs)
+        incomplete = sum(job.get("details_status") != "complete" for job in jobs)
+        if incomplete:
+            errors.append(f"Full descriptions unavailable for {incomplete} listings. Experience may be unknown. Up to 36 descriptions are retrieved per pass.")
     return {
-        # Pass structured jobs directly — extractor just needs to enrich them
-        "scraped_jobs": all_scraped_jobs,
-        # Keep raw_html_pages empty — we no longer use HTML pipeline
-        "raw_html_pages": ["__structured__"] if all_scraped_jobs else [],
-        "retry_count": retry_count + (1 if not all_scraped_jobs else 0),
+        "scraped_jobs": jobs,
+        "raw_html_pages": ["__structured__"] if jobs else [],
+        "retry_count": state.get("retry_count", 0) + int(not jobs),
         "current_step": "extractor",
-        "errors": errors,
-        "execution_log": log,
+        "errors": list(dict.fromkeys(errors)),
+        "execution_log": logs,
     }

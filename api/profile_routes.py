@@ -18,7 +18,8 @@ from loguru import logger
 
 router = APIRouter(prefix="/profile", tags=["profile"])
 
-UPLOAD_DIR = "./uploads/resumes"
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+UPLOAD_DIR = BACKEND_DIR / "uploads" / "resumes"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 TEXT_FIELDS = {
@@ -70,6 +71,18 @@ def validated_fields(parsed: dict) -> dict:
         if entries:
             fields[key] = entries
     return fields
+
+
+def resume_file(value: str | None) -> Path | None:
+    if not value:
+        return None
+    path = (BACKEND_DIR / value).resolve()
+    return path if path.is_relative_to(Path(UPLOAD_DIR).resolve()) and path.is_file() else None
+
+
+def profile_payload(profile: UserProfile) -> dict:
+    fields = {column.name: getattr(profile, column.name) for column in UserProfile.__table__.columns}
+    return {**fields, "has_resume": resume_file(profile.resume_path) is not None}
 
 
 def remove_resume(path: Path):
@@ -136,7 +149,7 @@ async def upload_resume(
         profile = UserProfile(user_id=current_user.id, email=current_user.email, skills=[], work_history=[], education=[])
         db.add(profile)
 
-    previous = profile.resume_path
+    previous = resume_file(profile.resume_path)
     for field, value in parsed.items():
         setattr(profile, field, value)
 
@@ -150,18 +163,16 @@ async def upload_resume(
         remove_resume(pdf_path)
         raise
 
-    if previous and Path(previous).name.startswith(f"{current_user.id}_"):
-        remove_resume(Path(previous))
-    return {"message": message, "profile": parsed}
+    if previous and previous.name.startswith(f"{current_user.id}_"):
+        remove_resume(previous)
+    return {"message": message, "profile": parsed, "saved_profile": profile_payload(profile)}
 
 
 @router.get("/resume")
 async def download_resume(db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user)):
     profile = await db.scalar(select(UserProfile).where(UserProfile.user_id == current_user.id))
-    if not profile or not profile.resume_path:
-        raise HTTPException(404, "Resume not found")
-    path = Path(profile.resume_path).resolve()
-    if not path.is_relative_to(Path(UPLOAD_DIR).resolve()) or not path.is_file():
+    path = resume_file(profile.resume_path) if profile else None
+    if path is None:
         raise HTTPException(404, "Resume not found")
     return FileResponse(path, media_type="application/pdf", filename="resume.pdf", headers={"Cache-Control": "private, no-store"})
 
@@ -177,7 +188,7 @@ async def get_profile(
     profile = result.scalar_one_or_none()
     if not profile:
         raise HTTPException(status_code=404, detail="Create a profile or upload your resume first.")
-    return profile
+    return profile_payload(profile)
 
 
 class ProfileUpdateRequest(BaseModel):

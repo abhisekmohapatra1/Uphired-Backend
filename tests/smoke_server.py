@@ -18,6 +18,10 @@ profile_routes.UPLOAD_DIR = fixture_uploads.name
 
 class SmokeBrowser(FakeBrowser):
     async def search_remoteok(self, query):
+        if query.lower() == "llm engineer":
+            return [{"title": "LLM Engineer", "company": "Fixture Company", "url": "https://example.com/llm", "location": "Bangalore", "source": "remoteok"}]
+        if query.lower() in {"agentic ai engineer", "generative ai engineer", "ai engineer"}:
+            return []
         if query.lower().startswith("rust"):
             if query.lower() == "rust developer":
                 return []

@@ -58,6 +58,46 @@ def state(**updates):
 
 
 class MatchingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_agentic_search_broadens_across_titles_and_respects_city(self):
+        def listings(query):
+            return [
+                {"title": "AI Engineer", "location": "Bangalore", "url": "https://example.com/ai"},
+                {"title": "LLM Engineer", "location": "Bengaluru", "url": "https://example.com/llm"},
+                {"title": "AI Agents Engineer", "location": "Delhi", "url": "https://example.com/delhi"},
+                {"title": "AI Sales Engineer", "location": "Bangalore", "url": "https://example.com/sales"},
+                {"title": "Civil Engineer", "location": "Bangalore", "url": "https://example.com/civil"},
+            ]
+        browser = FakeBrowser(listings)
+        graph = build_graph(browser_tools=browser)
+        request = state(user_query="Agentic AI Engineer", user_skills=["LangGraph"], location="Bengaluru")
+        reviewed = await graph.ainvoke(request)
+        self.assertTrue(reviewed["review_required"])
+        self.assertEqual(reviewed["proposed_queries"], ["LLM Engineer", "Generative AI Engineer", "AI Engineer"])
+        result = await graph.ainvoke({**request, "broadening_mode": "auto"})
+        self.assertEqual({job.title for job in result["ranked_jobs"]}, {"AI Engineer", "LLM Engineer"})
+        self.assertEqual(result["quality"]["excluded"]["location"], 4)
+        self.assertTrue(all(job.match_reasons[0].startswith("Related role:") for job in result["ranked_jobs"]))
+        strict = await graph.ainvoke({**request, "broadening_mode": "auto", "relevance_mode": "strict"})
+        self.assertEqual(strict["ranked_jobs"], [])
+
+    async def test_remoteok_reuses_feed_for_approved_titles(self):
+        from tools.browser_tools import BrowserTools
+        jobs = [{"title": "LLM Engineer"}, {"title": "Generative AI Developer"}]
+        async with BrowserTools() as browser:
+            with patch("tools.browser_tools._remoteok_feed_sync", return_value=jobs) as fetch:
+                self.assertEqual(await browser.search_remoteok("LLM Engineer"), jobs[:1])
+                self.assertEqual(await browser.search_remoteok("Generative AI Engineer"), jobs[1:])
+                fetch.assert_called_once()
+
+    async def test_agent_framework_evidence_and_direct_titles(self):
+        jobs = [
+            JobListing(title="Software Engineer", skills=["LangGraph"], url="https://example.com/1"),
+            JobListing(title="AI Agents Engineer", url="https://example.com/2"),
+            JobListing(title="Recruiter", skills=["LangGraph"], url="https://example.com/3"),
+        ]
+        ranked = await ranker_node(state(user_query="Agentic AI Engineer", extracted_jobs=jobs))
+        self.assertEqual([job.title for job in ranked["ranked_jobs"]], ["AI Agents Engineer", "Software Engineer"])
+
     async def test_resume_parser_accepts_fenced_json_and_rejects_non_objects(self):
         async def fenced(_):
             return AIMessage(content='\x60\x60\x60json\n{"skills":["Python"]}\n\x60\x60\x60')
@@ -243,6 +283,35 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         login = await self.client.post("/api/auth/login", data={"username": "NEW@EXAMPLE.COM", "password": "valid-password"})
         self.assertEqual(login.status_code, 200)
         self.assertEqual((await self.client.post("/api/auth/register", json={"email": "new@example.com", "password": "valid-password"})).status_code, 400)
+
+    async def test_review_reuses_candidates_when_board_becomes_unavailable(self):
+        def listings(query):
+            if query == "Agentic AI Engineer":
+                return [{"title": "LLM Engineer", "location": "Bangalore", "url": "https://example.com/llm"}]
+            raise RuntimeError("board unavailable")
+
+        async def graph():
+            return build_graph(checkpointer=make_checkpointer(), browser_tools=FakeBrowser(listings))
+
+        async def finish(response):
+            await asyncio.gather(*list(routes.tasks.values()))
+            path = "/api/job-results/" + response.json()["workflow_id"]
+            payload = (await self.client.get(path, headers=self.auth)).json()
+            self.assertNotIn("_review", payload)
+            return path, payload["result"]
+
+        with patch.object(routes, "get_graph", graph):
+            path, result = await finish(await self.client.post("/api/search-jobs", headers=self.auth,
+                json={"query": "Agentic AI Engineer", "location": "Bengaluru", "sites": ["remoteok"]}))
+            self.assertFalse(result["jobs"])
+            path, result = await finish(await self.client.post(path + "/review", headers=self.auth,
+                json={"queries": ["Generative AI Engineer"]}))
+            self.assertTrue(result["review_required"])
+            self.assertNotIn("Generative AI Engineer", result["proposed_queries"])
+            _, result = await finish(await self.client.post(path + "/review", headers=self.auth,
+                json={"queries": ["LLM Engineer"]}))
+            self.assertEqual([job["title"] for job in result["jobs"]], ["LLM Engineer"])
+            self.assertTrue(result["warnings"])
 
     async def test_search_history_and_approved_resume_are_owned(self):
         browser = FakeBrowser()

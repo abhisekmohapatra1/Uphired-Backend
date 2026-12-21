@@ -1,8 +1,8 @@
 import asyncio
 import json
-import concurrent.futures
+from urllib.parse import urlencode
 from urllib.parse import quote, quote_plus
-from agents.matching import title_relevance
+from agents.matching import title_relevance, terms
 from playwright.sync_api import sync_playwright
 from loguru import logger
 from config import settings
@@ -59,11 +59,8 @@ def _card_text(card, selectors):
 
 # ── RemoteOK ──────────────────────────────────────────────────────────────────
 
-def _search_remoteok_sync(query: str) -> list[dict]:
-    """
-    RemoteOK has a public JSON API at /api — returns real job data with real URLs.
-    We filter by query keywords client-side.
-    """
+def _remoteok_feed_sync() -> list[dict]:
+    """Fetch the query-independent feed once per search pass."""
     try:
         with sync_playwright() as p:
             browser = _make_browser(p)
@@ -76,44 +73,36 @@ def _search_remoteok_sync(query: str) -> list[dict]:
             browser.close()
 
             data = json.loads(body)
-            keywords = query.lower().split()
-            results = []
-
-            for job in data:
-                if not isinstance(job, dict) or "position" not in job:
-                    continue
-
-                # Filter by keyword match in title or tags
-                title = job.get("position", "").lower()
-                tags = [t.lower() for t in job.get("tags", [])]
-                combined = title + " " + " ".join(tags)
-
-                if title_relevance(job.get("position", ""), query) >= 0.5:
-                    results.append({
-                        "title": job.get("position", ""),
-                        "company": job.get("company", ""),
-                        "location": job.get("location", "") or "",
-                        "salary": job.get("salary", ""),
-                        "skills": job.get("tags", [])[:10],
-                        "description": job.get("description", "")[:300],
-                        "url": job.get("url", f"https://remoteok.com/l/{job.get('id', '')}"),
-                        "source": "remoteok",
-                    })
-
-                if len(results) >= 10:
-                    break
-
-            logger.info(f"RemoteOK: {len(results)} jobs matched '{query}'")
-            return results
+            if not isinstance(data, list):
+                raise ValueError("Unexpected RemoteOK response")
+            return [{
+                "title": job["position"],
+                "company": job.get("company", ""),
+                "location": job.get("location") or "",
+                "salary": job.get("salary", ""),
+                "skills": (job.get("tags") or [])[:10],
+                "description": (job.get("description") or "")[:60000],
+                "details_status": "complete" if 0 < len(job.get("description") or "") <= 60000 else "partial",
+                "url": job.get("url") or f"https://remoteok.com/l/{job['id']}",
+                "source": "remoteok", "posted_at": job.get("date", ""),
+            } for job in data if isinstance(job, dict) and job.get("position")
+                and (job.get("url") or job.get("id"))]
 
     except Exception as e:
         logger.error(f"RemoteOK failed: {e}")
-        return []
+        raise
 
 
 # ── LinkedIn ──────────────────────────────────────────────────────────────────
 
-def _search_linkedin_sync(query: str) -> list[dict]:
+def linkedin_url(query, city):
+    params = {"keywords": query, "sortBy": "DD"}
+    if city:
+        params["location"] = city
+    return "https://www.linkedin.com/jobs/search/?" + urlencode(params)
+
+
+def _search_linkedin_sync(query: str, city: str = "") -> list[dict]:
     """
     Scrapes LinkedIn public job listings.
     Extracts real job URLs from <a> tags — no LLM URL generation.
@@ -123,12 +112,9 @@ def _search_linkedin_sync(query: str) -> list[dict]:
             browser = _make_browser(p)
             page = _make_page(browser)
 
-            encoded = quote(query, safe="")
-            url = (
-                f"https://www.linkedin.com/jobs/search/"
-                f"?keywords={encoded}&sortBy=DD"
-            )
-            page.goto(url, wait_until="domcontentloaded", timeout=25000)
+            response = page.goto(linkedin_url(query, city), wait_until="domcontentloaded", timeout=25000)
+            if response and response.status >= 400:
+                raise RuntimeError(f"LinkedIn HTTP {response.status}")
             page.wait_for_timeout(4000)
 
             results = []
@@ -137,7 +123,7 @@ def _search_linkedin_sync(query: str) -> list[dict]:
             cards = page.locator("div.base-card").all()
             logger.info(f"LinkedIn: found {len(cards)} cards")
 
-            for card in cards[:15]:
+            for card in cards[:40]:
                 try:
                     title = card.locator("h3.base-search-card__title").inner_text(timeout=2000).strip()
                     company = card.locator("h4.base-search-card__subtitle").inner_text(timeout=2000).strip()
@@ -163,6 +149,7 @@ def _search_linkedin_sync(query: str) -> list[dict]:
                         "description": "",
                         "url": job_url,
                         "source": "linkedin",
+                        "posted_at": card.locator("time").first.get_attribute("datetime") if card.locator("time").count() else "",
                     })
                 except Exception:
                     continue
@@ -173,90 +160,27 @@ def _search_linkedin_sync(query: str) -> list[dict]:
 
     except Exception as e:
         logger.error(f"LinkedIn failed: {e}")
-        return []
+        raise
 
 
 # ── Indeed ────────────────────────────────────────────────────────────────────
 
-def _search_indeed_sync(query: str) -> list[dict]:
-    """
-    Indeed via their RSS feed — much more reliable than scraping HTML.
-    RSS gives clean structured data with real URLs.
-    """
-    try:
-        with sync_playwright() as p:
-            browser = _make_browser(p)
-            page = _make_page(browser)
-
-            # Indeed RSS feed — reliable, no JS rendering needed
-            encoded = quote_plus(query)
-            url = f"https://www.indeed.com/rss?q={encoded}&sort=date"
-            logger.debug(f"Indeed RSS: {url}")
-            page.goto(url, wait_until="domcontentloaded", timeout=20000)
-            page.wait_for_timeout(2000)
-
-            content = page.content()
-            browser.close()
-
-            # Parse RSS XML
-            from bs4 import BeautifulSoup
-            soup = BeautifulSoup(content, "lxml-xml")
-            items = soup.find_all("item")
-
-            if not items:
-                # RSS not available — try HTML with updated selectors
-                logger.warning("Indeed RSS empty, trying HTML fallback")
-                return _search_indeed_html_sync(query)
-
-            results = []
-            for item in items[:15]:
-                title = item.find("title")
-                link = item.find("link")
-                desc = item.find("description")
-
-                title_text = title.get_text(strip=True) if title else ""
-                job_url = link.get_text(strip=True) if link else ""
-                description = desc.get_text(strip=True)[:300] if desc else ""
-
-                # Extract company from title (format: "Job Title - Company")
-                company = ""
-                if " - " in title_text:
-                    parts = title_text.rsplit(" - ", 1)
-                    title_text = parts[0].strip()
-                    company = parts[1].strip() if len(parts) > 1 else ""
-
-                if job_url.startswith("http") and title_text:
-                    results.append({
-                        "title": title_text,
-                        "company": company,
-                        "location": "",
-                        "salary": "",
-                        "skills": [],
-                        "description": description,
-                        "url": job_url,
-                        "source": "indeed",
-                    })
-
-            logger.info(f"Indeed RSS: {len(results)} jobs")
-            return results
-
-    except Exception as e:
-        logger.error(f"Indeed RSS failed: {e}")
-        return []
-
-
-def _search_indeed_html_sync(query: str) -> list[dict]:
-    """Indeed HTML fallback with updated selectors."""
+def _search_indeed_sync(query: str, city: str = "") -> list[dict]:
+    """Fetch cards with location data in a single Playwright session."""
+    host = "in" if city.casefold() in {"bengaluru", "bangalore", "gurugram", "gurgaon", "mumbai", "delhi", "hyderabad", "pune", "chennai"} else "www"
+    base = f"https://{host}.indeed.com"
     try:
         with sync_playwright() as p:
             browser = _make_browser(p)
             page = _make_page(browser)
 
             encoded = quote_plus(query)
-            page.goto(
-                f"https://www.indeed.com/jobs?q={encoded}&sort=date",
+            response = page.goto(
+                f"{base}/jobs?q={encoded}&l={quote_plus(city)}&sort=date",
                 wait_until="domcontentloaded", timeout=20000
             )
+            if response and response.status >= 400:
+                raise RuntimeError(f"Indeed HTTP {response.status}")
             page.wait_for_timeout(4000)
 
             results = []
@@ -275,7 +199,7 @@ def _search_indeed_html_sync(query: str) -> list[dict]:
                             title = el.first.inner_text(timeout=1500).strip()
                             href = el.first.get_attribute("href", timeout=1500) or ""
                             if href:
-                                job_url = f"https://www.indeed.com{href}" if href.startswith("/") else href
+                                job_url = f"{base}{href}" if href.startswith("/") else href
                             break
 
                     for sel in ["[data-testid='company-name']", "span.companyName"]:
@@ -297,12 +221,12 @@ def _search_indeed_html_sync(query: str) -> list[dict]:
             browser.close()
             return results
     except Exception as e:
-        logger.error(f"Indeed HTML fallback failed: {e}")
-        return []
+        logger.error(f"Indeed failed: {e}")
+        raise
 
 # ── Naukri ────────────────────────────────────────────────────────────────────
 
-def _search_naukri_sync(query: str) -> list[dict]:
+def _search_naukri_sync(query: str, city: str = "") -> list[dict]:
     """
     Naukri.com with updated 2024 selectors.
     """
@@ -312,7 +236,8 @@ def _search_naukri_sync(query: str) -> list[dict]:
             page = _make_page(browser)
 
             encoded = quote(query.replace(" ", "-").lower(), safe="-")
-            url = f"https://www.naukri.com/{encoded}-jobs"
+            suffix = "-in-" + quote(city.lower().replace(" ", "-"), safe="-") if city else ""
+            url = f"https://www.naukri.com/{encoded}-jobs{suffix}"
             logger.debug(f"Naukri URL: {url}")
             page.goto(url, wait_until="domcontentloaded", timeout=25000)
             page.wait_for_timeout(5000)
@@ -387,7 +312,7 @@ def _search_naukri_sync(query: str) -> list[dict]:
 
     except Exception as e:
         logger.error(f"Naukri failed: {e}")
-        return []
+        raise
 
 # ── Wellfound ─────────────────────────────────────────────────────────────────
 
@@ -438,7 +363,7 @@ def _search_wellfound_sync(query: str) -> list[dict]:
 
     except Exception as e:
         logger.error(f"Wellfound failed: {e}")
-        return []
+        raise
 
 
 # ── YC Jobs ───────────────────────────────────────────────────────────────────
@@ -487,7 +412,7 @@ def _search_ycombinator_sync(query: str) -> list[dict]:
 
     except Exception as e:
         logger.error(f"YC failed: {e}")
-        return []
+        raise
 
 
 # ── Public async API ──────────────────────────────────────────────────────────
@@ -498,6 +423,10 @@ class BrowserTools:
     The LLM never generates URLs anymore — it only enriches existing data.
     """
 
+    def __init__(self, location=""):
+        self.location = location
+        self._remoteok_feed = None
+
     async def __aenter__(self):
         return self
 
@@ -505,16 +434,21 @@ class BrowserTools:
         pass
 
     async def search_remoteok(self, query: str) -> list[dict]:
-        return await asyncio.to_thread(_search_remoteok_sync, query)
+        if self._remoteok_feed is None:
+            self._remoteok_feed = await asyncio.to_thread(_remoteok_feed_sync)
+        agentic = "agentic" in terms(query)
+        return [job for job in self._remoteok_feed
+                if title_relevance(job["title"], query) >= 0.5
+                or (agentic and "engineer" in terms(job["title"]))]
 
     async def search_linkedin(self, query: str) -> list[dict]:
-        return await asyncio.to_thread(_search_linkedin_sync, query)
+        return await asyncio.to_thread(_search_linkedin_sync, query, self.location)
 
     async def search_indeed(self, query: str) -> list[dict]:
-        return await asyncio.to_thread(_search_indeed_sync, query)
+        return await asyncio.to_thread(_search_indeed_sync, query, self.location)
 
     async def search_naukri(self, query: str) -> list[dict]:
-        return await asyncio.to_thread(_search_naukri_sync, query)
+        return await asyncio.to_thread(_search_naukri_sync, query, self.location)
 
     async def search_wellfound(self, query: str) -> list[dict]:
         return await asyncio.to_thread(_search_wellfound_sync, query)
