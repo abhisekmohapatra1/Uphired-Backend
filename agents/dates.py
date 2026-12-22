@@ -24,3 +24,19 @@ def posted_date(value, now=None):
 
 def recency_key(job):
     return (bool(job.posted_at), job.posted_at)
+
+
+def expired(value, now=None):
+    """Date-only deadlines stay open through the end of the stated UTC day."""
+    if not value:
+        return False
+    now = now or datetime.now(timezone.utc)
+    try:
+        deadline = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        if len(value.strip()) == 10:
+            return deadline.date() < now.date()
+        if deadline.tzinfo is None:
+            deadline = deadline.replace(tzinfo=timezone.utc)
+        return deadline <= now
+    except (AttributeError, ValueError):
+        return False

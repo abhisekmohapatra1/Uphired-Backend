@@ -74,7 +74,7 @@ All endpoints below except registration/login require `Authorization: Bearer <to
 | PATCH/DELETE | `/api/applications/{id}` | Versioned update or remove |
 | GET | `/api/applications/{id}/events` | Activity history |
 | GET | `/api/applications/summary` | Stage counts and follow-ups due |
-| GET | `/api/applications/export` | Export all your applications to CSV |
+| GET | `/api/applications/export` | Export filtered applications to CSV. Add include_notes=true to include private notes |
 
 Optional `/ws/execution/{id}` accepts a JSON first message `{"token":"..."}` within five seconds, then streams only the authenticated owner's search. The frontend uses same-origin polling to work behind ordinary reverse proxies.
 
@@ -123,3 +123,12 @@ Applications can be entered with an initial stage, notes and follow-up date. CSV
 Production deployment still requires the operational work described above, including durable worker coordination if scaling beyond one process. Public-board restrictions may prevent complete posting retrieval.
 
 Search results default to newest known publication dates, then evidence score for ties. Dates come from source cards, feeds or JobPosting metadata. Unknown dates appear last and are labelled in the interface. Older listings remain available; publication date does not confirm that a vacancy is still open. Skill badges and scoring compare normalized skill names without case sensitivity.
+
+
+### Shortlist review
+
+Search accepts fractional years of experience. The parser handles decimal years, month counts and comma-separated preferred criteria. It preserves the clause used for the comparison. Balanced LLM Engineer searches also consider AI and ML engineering postings with explicit LLM evidence. Experience eligibility remains separate from the role and skill score. For candidates with fewer than three years, senior, lead, staff and principal titles require manual review even if a lower number appears in the text.
+
+The detail reader shares its budget across boards and skips listings with complete descriptions. A known past JobPosting validThrough deadline excludes a listing. Date-only deadlines use the end of the stated UTC day. Missing dates and deadlines still require checking the original listing. Reopened HTTP search results include the current owner's application stage. Historical results retain the original extraction, so run a new search to use the latest rules.
+
+CSV downloads omit the notes column unless explicitly requested. The workspace checkbox enables an export with private notes.

@@ -1,5 +1,6 @@
 """Local-only E2E fixture server. Never use as a deployment entry point."""
 import os
+from datetime import datetime, timezone, timedelta
 from tempfile import TemporaryDirectory
 os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///:memory:"
 os.environ["AUTH_SECRET_KEY"] = "local-smoke-test-secret-only-123456789"
@@ -19,7 +20,13 @@ profile_routes.UPLOAD_DIR = fixture_uploads.name
 class SmokeBrowser(FakeBrowser):
     async def search_remoteok(self, query):
         if query.lower() == "llm engineer":
-            return [{"title": "LLM Engineer", "company": "Fixture Company", "url": "https://example.com/llm", "location": "Bangalore", "source": "remoteok"}]
+            now = datetime.now(timezone.utc)
+            return [
+                {"title": "LLM Engineer", "company": "Fixture Company", "url": "https://example.com/llm", "location": "Bangalore", "source": "remoteok", "description": "Minimum 2.5 years of experience required, Python preferred.", "posted_at": now.isoformat()},
+                {"title": "Lead LLM Engineer", "company": "Fixture Labs", "url": "https://example.com/lead", "location": "Bengaluru", "description": "2 years of Python experience required.", "posted_at": now.isoformat()},
+                {"title": "Senior LLM Engineer", "company": "Another Company", "url": "https://example.com/senior", "location": "Bengaluru", "description": "8 years of experience required, Python preferred."},
+                {"title": "LLM Developer", "company": "Third Company", "url": "https://example.com/old", "location": "Bengaluru", "posted_at": (now - timedelta(days=65)).isoformat()},
+            ]
         if query.lower() in {"agentic ai engineer", "generative ai engineer", "ai engineer"}:
             return []
         if query.lower().startswith("rust"):

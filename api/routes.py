@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from api.auth_routes import get_current_user
 from db.database import AsyncSessionLocal, get_db
-from db.models import SearchSession, User
+from db.models import Application, SearchSession, User
 from graph.workflow import get_graph
 from loguru import logger
 
@@ -24,7 +24,7 @@ class SearchRequest(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
     query: str = Field(min_length=2, max_length=200)
     skills: list[str] = Field(default_factory=list, max_length=50)
-    experience_years: int = Field(default=0, ge=0, le=50)
+    experience_years: float = Field(default=0, ge=0, le=50)
     sites: list[Literal["linkedin", "remoteok", "indeed", "naukri", "wellfound", "ycombinator"]] = Field(default_factory=lambda: ["linkedin", "remoteok", "indeed"], min_length=1, max_length=6)
     market: Literal["global", "india", "us", "uk"] = "global"
     broadening_mode: Literal["review", "auto", "off"] = "review"
@@ -135,7 +135,20 @@ async def run_workflow(workflow_id, request, approved_queries=None, review=None)
 @router.get("/job-results/{workflow_id}")
 async def get_results(workflow_id: str, db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     row = await owned_run(workflow_id, user.id, db)
-    return {key: value for key, value in row.payload.items() if key not in {"user_id", "_review"}}
+    payload = {key: value for key, value in row.payload.items() if key not in {"user_id", "_review"}}
+    result = payload.get("result") or {}
+    jobs = result.get("jobs", [])
+    if jobs:
+        # Keep the search snapshot immutable, but show the owner's current stage.
+        statuses = dict((await db.execute(
+            select(Application.url, Application.status).where(
+                Application.user_id == user.id, Application.url.in_([job["url"] for job in jobs])
+            )
+        )).all())
+        payload["result"] = {**result, "jobs": [
+            {**job, "application_status": statuses.get(job["url"])} for job in jobs
+        ]}
+    return payload
 
 
 @router.post("/job-results/{workflow_id}/review")

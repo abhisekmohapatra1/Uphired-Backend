@@ -11,6 +11,7 @@ class JobListing:
     location: str = ""
     salary: str = ""
     posted_at: str = ""
+    valid_through: str = ""
     skills: List[str] = field(default_factory=list)
     description: str = ""
     url: str = ""
@@ -39,7 +40,7 @@ class AgentState(TypedDict):
     # Input
     user_query: str
     user_skills: List[str]
-    experience_years: int
+    experience_years: float
     preferred_sites: List[str]       # ← NEW: from frontend site selector
     market: str                      # ← NEW: global/india/us/uk
 

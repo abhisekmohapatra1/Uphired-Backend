@@ -1,7 +1,7 @@
 from agents.matching import canonical_url, skill_key, title_relevance, terms, location_matches, conflicts_with_ai_role
 from graph.state import AgentState
 import re
-from agents.dates import recency_key
+from agents.dates import recency_key, expired
 
 # Historical prompt eval compatibility. Runtime ranking does not use LLM scores.
 RELEVANCE_PROMPT = "Return a JSON array of indices whose titles match the requested role. Do not accept unrelated roles merely because they share a generic word such as engineer."
@@ -24,10 +24,14 @@ async def ranker_node(state: AgentState) -> dict:
     strict = state.get("relevance_mode", "balanced") == "strict"
     ranked = []
     rejected = 0
-    excluded = {"role": 0, "location": 0, "remote": 0, "score": 0, "experience": 0}
+    excluded = {"expired": 0, "role": 0, "location": 0, "remote": 0, "score": 0, "experience": 0}
     intent = terms(state["user_query"])
     alternatives = state.get("proposed_queries", []) if state.get("search_broadened") else []
     for job in candidates:
+        if expired(job.valid_through):
+            excluded["expired"] += 1
+            rejected += 1
+            continue
         job.url = canonical_url(job.url)
         relevance = title_relevance(job.title, state["user_query"])
         reason = ""
@@ -40,6 +44,12 @@ async def ranker_node(state: AgentState) -> dict:
             if requested and requested <= evidence_terms:
                 relevance = 0.8
                 reason = "The posting explicitly mentions the requested specialization."
+        if (not strict and intent == {"llm", "engineer"} and "engineer" in title_terms
+                and title_terms & {"ai", "machinelearning", "generative", "rag"}
+                and not conflicts_with_ai_role(intent, title_terms) and relevance < 1
+                and "llm" in terms(job.description + " " + " ".join(job.skills))):
+            relevance = 0.8
+            reason = "This AI engineering posting explicitly mentions large language models."
         if "agentic" in intent and "engineer" in terms(job.title) and relevance < 1:
             evidence = terms(" ".join([job.title, job.description, *job.skills]))
             if not strict and not conflicts_with_ai_role(intent, terms(job.title)) and evidence & {"agentic", "langgraph", "crewai", "autogen"}:
@@ -70,7 +80,9 @@ async def ranker_node(state: AgentState) -> dict:
             excluded["experience"] += 1
             rejected += 1
             continue
-        job.experience_status = "meets_requirement" if job.experience_min is not None else "unknown"
+        seniority_review = bool(re.search(r"\b(senior|sr|lead|staff|principal)\b", job.title, re.I)
+                                and state.get("experience_years", 0) < 3)
+        job.experience_status = "meets_requirement" if job.experience_min is not None and not seniority_review else "unknown"
         required = {skill_key(s) for s in job.skills}
         job.matched_skills = [s for s in job.skills if skill_key(s) in user_skills]
         job.missing_skills = [s for s in job.skills if skill_key(s) not in user_skills] if user_skills else []
@@ -81,7 +93,7 @@ async def ranker_node(state: AgentState) -> dict:
         job.match_reasons.append(f"Minimum experience: {job.experience_min:g} years" if job.experience_min is not None else "Experience requirement unknown; verify before applying")
         if job.inferred_skills:
             job.match_reasons.append("Suggested skills are not used to calculate this score")
-        if re.search(r"\b(senior|lead|staff|principal)\b", job.title, re.I) and state.get("experience_years", 0) < 3:
+        if seniority_review:
             job.match_reasons.append("Seniority may exceed your experience; verify before applying")
         if not job.location:
             job.match_reasons.append("Location not provided by source")
@@ -91,12 +103,13 @@ async def ranker_node(state: AgentState) -> dict:
             excluded["score"] += 1
             rejected += 1
     seen_urls, seen_roles, unique = set(), set(), []
-    for job in sorted(ranked, key=lambda j: (-j.match_score, j.title.lower(), j.company.lower())):
+    ranked.sort(key=lambda j: (-j.match_score, j.title.lower(), j.company.lower()))
+    ranked.sort(key=recency_key, reverse=True)
+    for job in ranked:
         role = (job.title.lower().strip(), job.company.lower().strip(), job.location.lower().strip())
         if job.url in seen_urls or (job.company and role in seen_roles):
             continue
         seen_urls.add(job.url)
         seen_roles.add(role)
         unique.append(job)
-    unique.sort(key=recency_key, reverse=True)
     return {"ranked_jobs": unique, "current_step": "summary", "quality": {"excluded": excluded, "candidates": len(candidates), "filtered": rejected, "duplicates": len(ranked) - len(unique), "returned": len(unique)}, "execution_log": state.get("execution_log", []) + [f"[Ranker] {len(candidates)} candidates; {rejected} filtered; {len(unique)} relevant, unique results"]}

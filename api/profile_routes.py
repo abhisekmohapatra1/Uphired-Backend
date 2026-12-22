@@ -49,7 +49,7 @@ def validated_fields(parsed: dict) -> dict:
         if isinstance(value := parsed.get(key), str) and value.strip()
     }
     years = parsed.get("experience_years")
-    if type(years) is int and 0 <= years <= 50:
+    if type(years) in (int, float) and 0 <= years <= 50:
         fields["experience_years"] = years
     for key in ("skills", "certifications"):
         values = parsed.get(key)
@@ -200,7 +200,7 @@ class ProfileUpdateRequest(BaseModel):
     linkedin_url: Optional[str] = None
     github_url: Optional[str] = None
     skills: Optional[list[str]] = Field(default=None, max_length=50)
-    experience_years: Optional[int] = Field(default=None, ge=0, le=50)
+    experience_years: Optional[float] = Field(default=None, ge=0, le=50)
     summary: Optional[str] = Field(default=None, max_length=5000)
 
 

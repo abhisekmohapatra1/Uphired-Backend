@@ -107,7 +107,7 @@ async def summary(db: AsyncSession = Depends(get_db), user: User = Depends(get_c
 
 
 @router.get("/export")
-async def export(status: Stage | None = None, q: str = Query(default="", max_length=200), overdue: bool = False,
+async def export(include_notes: bool = False, status: Stage | None = None, q: str = Query(default="", max_length=200), overdue: bool = False,
                  db: AsyncSession = Depends(get_db), user: User = Depends(get_current_user)):
     filters = list(visible_applications(user.id))
     if status:
@@ -120,6 +120,8 @@ async def export(status: Stage | None = None, q: str = Query(default="", max_len
     output = io.StringIO(newline="")
     writer = csv.writer(output)
     fields = ["title", "company", "url", "location", "status", "notes", "follow_up", "created_at", "updated_at", "source"]
+    if not include_notes:
+        fields.remove("notes")
     writer.writerow(fields)
     for item in items:
         row = []

@@ -38,7 +38,7 @@ class UserProfile(Base):
     # Parsed resume data
     resume_path     = Column(String(500))   # path to uploaded PDF
     skills          = Column(JSON)          # ["Python", "FastAPI", ...]
-    experience_years = Column(Integer)
+    experience_years = Column(Float)
     work_history    = Column(JSON)          # [{company, role, duration, description}]
     education       = Column(JSON)          # [{degree, institution, year}]
     certifications  = Column(JSON)          # ["AWS SAA", ...]
